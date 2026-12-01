@@ -1,0 +1,10 @@
+node_modules
+dist
+dev-dist
+coverage
+.data
+package-lock.json
+apps/web/public/*.png
+apps/web/public/*.ico
+guide.txt
+guide.expo-original.txt

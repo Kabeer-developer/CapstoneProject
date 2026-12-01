@@ -1,0 +1,51 @@
+@import 'tailwindcss';
+
+/* Design tokens. All text/background pairs meet WCAG 2.1 AA contrast. */
+@theme {
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans', sans-serif;
+
+  --color-primary: #0f766e;
+  --color-primary-hover: #115e59;
+  --color-primary-soft: #ccfbf1;
+  --color-on-primary: #ffffff;
+
+  --color-surface: #ffffff;
+  --color-canvas: #f8fafc;
+  --color-muted: #f1f5f9;
+  --color-border: #cbd5e1;
+  --color-ink: #0f172a;
+  --color-ink-muted: #475569;
+
+  --color-danger: #b91c1c;
+  --color-danger-hover: #991b1b;
+  --color-danger-soft: #fef2f2;
+  --color-warning: #92400e;
+  --color-warning-soft: #fffbeb;
+  --color-success: #166534;
+  --color-success-soft: #f0fdf4;
+  --color-info: #1e40af;
+  --color-info-soft: #eff6ff;
+
+  --radius-card: 0.75rem;
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-canvas text-ink font-sans antialiased;
+  }
+  :focus-visible {
+    @apply outline-3 outline-offset-2 outline-primary;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

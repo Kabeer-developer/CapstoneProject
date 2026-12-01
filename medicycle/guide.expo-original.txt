@@ -1,0 +1,926 @@
+# MediCycle AI - Module-by-Module Build Guide (Greenfield to Production)
+
+## 0. How to use this guide
+
+This guide is organized as VERTICAL MODULES. Each module is a complete,
+shippable slice: backend (data model, API, jobs), mobile frontend (screens,
+navigation, state, UX states), tests, and documentation.
+
+When the instruction is "complete mod N", ALL of the following must be true
+for module N before it is reported as complete:
+
+1. Every item under "Backend" is implemented.
+2. Every item under "Mobile" is implemented and reachable from the app UI.
+3. Every item under "Tests" exists and passes.
+4. Every item under "Done when" is demonstrated with evidence.
+5. The Universal Definition of Done (section 3) is satisfied.
+
+If anything cannot be finished (missing external service, policy decision,
+credentials, device), the module is reported as BLOCKED with the exact
+reason, never as complete. Placeholder data, mock-only flows, TODO stubs, or
+"pending integration" cards do not count as complete.
+
+Modules are numbered in BUILD ORDER. A module may only start once its
+"Depends on" modules are complete. Section 6 maps the original 30 feature
+areas to these modules so no functionality is lost.
+
+Status reporting format (when asked "current status"): exactly five lines -
+two previous modules, the current module, and the next two - each line only
+"Module N - <status>". Statuses: Not started, In progress, Blocked, Complete.
+
+## 1. Product summary
+
+MediCycle AI helps people and organizations track household/organizational
+medicines, prevent waste through expiry management, and safely redistribute
+eligible unexpired medicines through a verified donation marketplace with
+secure QR handover, trust, recall awareness, and impact analytics.
+
+Core principles:
+- Safety rules decide eligibility. AI/OCR only extracts and recommends; it
+  never overrides safety rules and never claims clinical equivalence or
+  substitution.
+- The user confirms all AI/OCR-extracted data.
+- Privacy by default: approximate location, minimal push/QR payloads, no
+  secrets or tokens in logs.
+- Every metric shown comes from authoritative data; no fabricated values.
+- Server-side authorization on every protected route; ownership checks
+  prevent IDOR.
+
+Roles: USER (donor/recipient), ORG_MEMBER, ORG_ADMIN, ADMIN, SUPERADMIN.
+
+## 2. Technology stack
+
+- Monorepo: npm workspaces (`apps/backend`, `apps/mobile`), TypeScript strict.
+- Backend: Node.js, Express 5, MongoDB + Mongoose, Zod validation, JWT
+  (HS256, access + refresh), bcryptjs, Helmet, CORS, express-rate-limit,
+  structured logging with redaction, node-cron or a job queue for background
+  jobs, Vitest + Supertest + mongodb-memory-server for tests.
+- Mobile: Expo (React Native), React Navigation, TanStack Query, Zustand,
+  Axios, React Hook Form + Zod, Expo SecureStore, Expo Camera, Expo Location,
+  Expo Notifications (FCM/APNs), on-device or server OCR, Jest + React
+  Native Testing Library for component tests.
+- AI: pluggable provider behind a server-side interface with deterministic
+  fallback; no provider keys in the mobile app.
+- Ops: Docker for local MongoDB, CI running typecheck/lint/test/build, EAS
+  for mobile builds.
+
+## 3. Universal Definition of Done (applies to every module)
+
+Backend
+- Mongoose models with validation and required indexes.
+- Zod-validated request bodies/params/queries; consistent error envelope
+  `{ error: { code, message, details?, requestId } }`.
+- Authentication and role/ownership authorization on every protected route.
+- Business state transitions are explicit and atomic where they touch
+  multiple documents or quantities.
+- Security/audit events emitted for sensitive actions (after Module 2).
+- No secrets, tokens, passwords, or exact coordinates in logs.
+
+Mobile
+- Every feature reachable through navigation; no dead buttons.
+- Loading, empty, error, and success states for every screen; forms show
+  field-level validation errors and server errors.
+- Uses the shared API client (token refresh, error mapping).
+- Accessible labels, font scaling respected, adequate contrast.
+- Works on Android emulator; iOS simulator if available.
+
+Tests
+- Backend unit tests for business rules.
+- Backend integration tests against a real MongoDB (mongodb-memory-server or
+  Docker) covering happy path, validation errors, unauthorized, wrong role,
+  wrong owner, and edge cases from the verification matrix (section 7).
+- Mobile component tests for key screens/forms.
+- Manual (or automated E2E) walk-through of the module's user flows on an
+  emulator, recorded in the module's evidence notes.
+
+Quality gates
+- `npm run typecheck`, `npm run lint`, `npm test`, backend build, and mobile
+  bundle export all pass.
+- README/API docs updated for new endpoints, env vars, and screens.
+- `.envexample` updated for any new configuration.
+- Traceability record (section 8) updated with evidence.
+
+## 4. Policy decisions required (Phase 0, before Module 8 goes live)
+
+These do not block early modules but must be resolved before any real
+donation is allowed in production:
+- Target jurisdictions and whether peer-to-peer medicine donation is legal.
+- Prohibited categories (controlled substances, prescription-only,
+  refrigerated, opened liquids, etc.).
+- Minimum remaining shelf life for donation (default proposal: 90 days).
+- Recall data sources and review staffing.
+- Organization verification documents required.
+- Data retention, deletion, consent, and age requirements.
+Until decided, the safety engine uses the conservative defaults stated in
+Module 8 and the app shows a "pilot/test only" notice.
+
+## 5. Modules (build order)
+
+---------------------------------------------------------------------------
+### Module 0 - Project foundation
+Depends on: none
+
+Backend
+- Workspace, TypeScript strict config, ESLint/Prettier, scripts
+  (dev/build/test/typecheck/lint).
+- Env loading and validation (rejects placeholder secrets), `.envexample`.
+- Express app: Helmet, CORS allow-list, JSON size limit, request ID,
+  structured redacting logger, global rate limit, 404 and error handlers
+  with the standard error envelope.
+- MongoDB connection with retry, graceful shutdown.
+- `/health/live` and `/health/ready` (ready reflects DB state).
+- Docker Compose for local MongoDB.
+
+Mobile
+- Expo app with TypeScript, navigation container, theme/design tokens,
+  reusable components (Button, TextField, Card, Screen, LoadingState,
+  EmptyState, ErrorState, Banner).
+- Env-based API URL (`EXPO_PUBLIC_API_URL`), Axios client with error mapping.
+- Query client and global error boundary.
+- Splash/app icon placeholders, app name and identifiers.
+
+Tests
+- Health endpoint tests, error envelope tests, env validation tests.
+- Component tests for shared UI components.
+- CI workflow running all quality gates.
+
+Done when
+- `docker compose up` + `npm run dev` brings up backend connected to Mongo,
+  readiness returns 200; mobile app launches on emulator and shows the
+  backend health status on a debug screen.
+
+---------------------------------------------------------------------------
+### Module 1 - Authentication and account management
+Depends on: 0  (covers original features 1 and auth parts of 22)
+
+Backend
+- User model: name, email (unique, normalized), passwordHash, role, status
+  (active/suspended/deactivated), tokenVersion, failedLoginCount, lockUntil,
+  profile fields (phone optional, avatar optional, approximate area).
+- Session/refresh-token model: hashed token, device info, expiry, revokedAt.
+- Endpoints: register, login, refresh (rotation + reuse detection revoking
+  the family), logout, logout-all, get/update profile, change password
+  (revokes other sessions, bumps tokenVersion), deactivate account,
+  list active sessions, revoke a session.
+- Failed-login tracking, lockout, auth-specific rate limits.
+- Middleware: authenticate (JWT HS256 pinned, tokenVersion, session,
+  status), requireRole, admin-only route example (`/api/v1/admin/ping`).
+- Admin endpoints: suspend/unsuspend user, with self-lockout and
+  last-admin protection.
+- Privileged roles can never be self-assigned at registration.
+
+Mobile
+- Screens: Welcome, Login, Register, Forgot/Help info, Profile (view/edit),
+  Change Password, Active Sessions (list, revoke, logout all), Deactivate
+  Account (with confirmation), Settings entry.
+- SecureStore session persistence; session restore on launch; automatic
+  refresh; forced sign-out on refresh failure, suspension, or deactivation
+  with a clear message.
+- Auth-aware navigation (auth stack vs main tabs); lockout and rate-limit
+  messages shown clearly.
+- Main tab shell: Home, Inventory, Marketplace, Notifications, Profile
+  (tabs for later modules show a "coming in Module N" screen only until
+  that module is built).
+
+Tests
+- Integration (real Mongo): register, duplicate email, login success/fail,
+  lockout and unlock, refresh rotation, refresh reuse revokes family,
+  logout, logout-all, change password invalidates old tokens, deactivated
+  and suspended users rejected, role checks, last-admin protection,
+  profile update ownership.
+- Mobile: login/register form validation, session restore, refresh flow,
+  sign-out on 401 after failed refresh.
+
+Done when
+- On an emulator a user can register, log in, edit profile, change
+  password, see and revoke sessions, log out everywhere, and deactivate;
+  all backed by real MongoDB and verified by tests.
+
+---------------------------------------------------------------------------
+### Module 2 - Audit and security telemetry
+Depends on: 1  (original 23)
+
+Backend
+- AuditEvent model: actor, action, entity type/id, severity
+  (INFO/WARNING/HIGH/CRITICAL), requestId, IP hash, metadata (redacted),
+  createdAt; append-only with hash chaining for tamper evidence.
+- Audit service used by auth (logins, failures, lockouts, password change,
+  logout-all, suspension), admin actions, and authorization denials
+  (IDOR/forbidden).
+- Admin endpoint: list/filter (actor, action, entity, severity, date),
+  paginate; verify chain integrity endpoint.
+
+Mobile
+- Admin-only "Audit Log" screen: filters, severity chips, infinite scroll,
+  event detail. Hidden for non-admin roles.
+- User "Security activity" screen showing own recent security events.
+
+Tests
+- Events are written for each auth action; secrets are redacted; non-admin
+  denied; chain tampering is detected; pagination and filters.
+
+Done when
+- Admin on device can browse and filter real audit events produced by
+  Module 1 actions; normal users see their own security activity.
+
+---------------------------------------------------------------------------
+### Module 3 - Medicine inventory
+Depends on: 1, 2  (original 3)
+
+Backend
+- Medicine model: owner (user or organization), name, genericName/active
+  ingredient, strength, form, manufacturer, batchNumber, expiryDate,
+  quantity + unit, packagingCondition (sealed/opened/damaged), notes,
+  imageUrl, source (manual/scan), status (active/consumed/discarded/
+  donated/reserved), timestamps.
+- Image upload (size/type validated) to local storage in dev, object
+  storage in prod, served via signed or authorized URL.
+- CRUD, update quantity, soft delete, search (name/generic), filters
+  (form, status, expiry window), sort (expiry, name, created), pagination,
+  stats endpoint (counts by status, total quantity).
+- Ownership enforcement on every operation.
+
+Mobile
+- Inventory list with search, filter sheet, sort, pull-to-refresh,
+  pagination, empty state.
+- Add/Edit medicine form (all fields, date picker, image picker/camera),
+  medicine detail screen, quantity adjust, delete with confirmation.
+- Inventory statistics summary on the inventory screen.
+
+Tests
+- CRUD, validation, ownership (IDOR blocked), search/filter/sort/paginate,
+  stats correctness, image validation; mobile form tests.
+
+Done when
+- User can fully manage their inventory on device with images, and all
+  operations persist in MongoDB.
+
+---------------------------------------------------------------------------
+### Module 4 - AI scanner and OCR
+Depends on: 3  (original 4)
+
+Backend
+- OCR/AI extraction endpoint behind a provider interface (e.g. Google
+  Vision / on-device ML Kit result post-processing) with deterministic
+  parsers for expiry date formats, batch, manufacturer.
+- Returns per-field values + confidence; flags low confidence/invalid.
+- Provider failure -> graceful error with manual-entry fallback.
+
+Mobile
+- Camera screen with permission handling, capture, retake, gallery pick,
+  blur/quality hint.
+- Review screen: extracted fields pre-filled, low-confidence highlights,
+  manual correction, explicit "I confirm" step, then saves to inventory
+  with `source=scan`.
+- Clear message that the scan is an aid and the user is responsible for
+  verifying.
+
+Tests
+- Parser unit tests (many date formats, garbage text), confidence
+  thresholds, provider failure fallback, permission denied flow.
+
+Done when
+- On device, user scans a medicine pack, corrects fields, confirms, and
+  sees it in inventory; failures fall back to manual entry.
+
+---------------------------------------------------------------------------
+### Module 5 - Notifications and deep linking
+Depends on: 1  (original 15, 16)
+
+Backend
+- DeviceToken model (user, token, platform, lastSeen); register/refresh/
+  delete; cleanup on logout and invalid-token responses; multi-device.
+- Notification model (user, type, title, body, data, readAt); list,
+  unread count, mark read/all read.
+- Notification preferences per category.
+- Push sender service (Expo push / FCM) with minimal payloads (no medicine
+  names or personal data in push body when sensitive; just IDs/types).
+- Notification service API used by later modules to emit typed events
+  (expiry, donation, request, approval, reservation, handover, completion,
+  safety/recall, organization, security).
+- Security notifications for new-device login and password change.
+
+Mobile
+- Permission prompt with rationale, token registration, refresh on change,
+  removal on logout.
+- Notification Center tab: list, unread badge, mark read, empty state.
+- Preferences screen.
+- Foreground/background/terminated handling.
+- Deep linking (`medicycle://` + universal links) to inventory item,
+  donation, request, handover, admin pages; auth-aware (redirect to login
+  then continue), unauthorized, invalid/stale target, offline handling;
+  refetch data after navigation.
+
+Tests
+- Token lifecycle, payload minimization, preferences respected, unread
+  counts, deep link parser/route guard tests.
+
+Done when
+- A password change on one device produces a push and an in-app
+  notification on another device; tapping it deep-links correctly.
+
+---------------------------------------------------------------------------
+### Module 6 - Smart expiry management
+Depends on: 3, 5  (original 5)
+
+Backend
+- Computed expiry status: safe / expiring_soon (<=30 days) / expired,
+  days remaining; stored and refreshed by a daily background job.
+- Job sends warnings at 30, 15, 7 days and on expiry (deduplicated per
+  medicine per threshold), and updates statuses.
+- Expiry endpoints: grouped buckets, sort/filter by urgency.
+- Donation urgency score used later by the marketplace.
+
+Mobile
+- Expiry screen: buckets (expired, 7, 15, 30 days, safe), color/status
+  badges in inventory list and detail, filter by expiry status.
+- Notifications deep-link to the medicine.
+
+Tests
+- Boundary dates (timezone, day 30/15/7/0), job idempotency, no duplicate
+  reminders, status transitions.
+
+Done when
+- With seeded synthetic medicines, running the job produces correct
+  statuses and exactly one notification per threshold on device.
+
+---------------------------------------------------------------------------
+### Module 7 - Recall intelligence
+Depends on: 3, 5, 2  (original 9)
+
+Backend
+- Recall model: source, reference, product name, generic, manufacturer,
+  batch numbers, severity, status (active/resolved), dates.
+- Admin CRUD + CSV/JSON import; optional scheduled fetch from configured
+  official source.
+- Matching engine (name/generic/manufacturer/batch, normalized) flags
+  inventory items; propagates status to affected medicines; notifies
+  owners; audit trail; review workflow for uncertain matches.
+- Hooks for later rechecks of listings and pending transactions.
+
+Mobile
+- Recall badge/banner on affected medicines with details and guidance.
+- Recalls list screen for users (relevant to them).
+- Admin recall management screens (create/import/edit/resolve, review
+  uncertain matches).
+
+Tests
+- Matching precision cases, batch-specific vs product-wide recalls,
+  propagation, notifications, admin authorization.
+
+Done when
+- Admin creates a recall on device; matching users' medicines are flagged
+  and owners are notified.
+
+---------------------------------------------------------------------------
+### Module 8 - Medicine safety engine
+Depends on: 6, 7  (original 8)
+
+Backend
+- Deterministic rule engine with versioned rules: expiry and minimum
+  shelf life, recall, restricted/prohibited categories, packaging condition,
+  missing required info, data quality, OCR confidence, conflicting data.
+- Outcomes: eligible, warning, review_required, ineligible, blocked; each
+  with machine-readable reasons and human-readable explanations.
+- Safety review queue for review_required items (admin approve/reject
+  with notes, audited).
+- Exposed `evaluate()` used at: donation creation, request submission,
+  donor approval, reservation, handover start, handover completion.
+- AI outputs cannot change outcomes.
+
+Mobile
+- "Check donation eligibility" on medicine detail showing outcome and
+  reasons.
+- Admin safety review queue screens.
+- Pilot/test notice when policy decisions are unresolved.
+
+Tests
+- Rule-by-rule unit tests, combined cases, rule versioning, review flow,
+  authorization.
+
+Done when
+- Eligibility checks on device match the rule tests for every outcome,
+  and review-required items flow through the admin queue.
+
+---------------------------------------------------------------------------
+### Module 9 - Location discovery
+Depends on: 1  (original 10)
+
+Backend
+- Store approximate location (rounded/geohash, 2dsphere index) for users,
+  organizations, listings; never return exact coordinates to other users.
+- Nearby query with distance ranking and radius, returning approximate
+  distance buckets.
+
+Mobile
+- Location permission flow, GPS disabled and denied handling, manual area
+  entry fallback, privacy explanation, update location from settings.
+
+Tests
+- Coordinate rounding, nearby ordering, no exact coordinate leakage,
+  fallbacks.
+
+Done when
+- User sets location via GPS or manual area and backend nearby queries
+  return correctly ranked approximate results.
+
+---------------------------------------------------------------------------
+### Module 10 - Organization portal
+Depends on: 1, 2, 5, 9  (original 17)
+
+Backend
+- Organization model: type (NGO/pharmacy/charity/community/other
+  approved), details, address (approximate public area), documents,
+  verification status (pending/verified/rejected/suspended), members with
+  roles (ORG_ADMIN/ORG_MEMBER).
+- Onboarding/registration, profile edit, document upload, member invite/
+  remove, settings, activity feed.
+- Admin verification queue: review documents, approve/reject with notes,
+  emergency suspension (audited, notified).
+- Organization-owned inventory (Module 3 owner=org) and scoped
+  authorization.
+- Public organization discovery (verified only), verified badge.
+
+Mobile
+- Create organization flow, org profile, documents upload, members,
+  settings, org inventory switcher, verification status screen.
+- Admin verification queue screens.
+- Organization discovery list/detail with verified badge.
+
+Tests
+- Org-scoped authorization, member roles, verification lifecycle,
+  suspended org blocked, document validation.
+
+Done when
+- A user creates an org, uploads documents, an admin verifies it on
+  device, and the verified badge appears in discovery.
+
+---------------------------------------------------------------------------
+### Module 11 - Donation marketplace
+Depends on: 3, 6, 8, 9, 10  (original 7)
+
+Backend
+- DonationListing model: medicine ref, donor (user/org), quantity
+  available, details, status (draft/active/paused/reserved_partial/
+  fulfilled/cancelled/blocked/expired), safety snapshot, approximate
+  location.
+- Create from inventory (runs safety engine), edit where allowed, cancel,
+  donor listing history.
+- Browse/search/filter (name, form, distance, expiry urgency, verified
+  donor), sort, pagination, nearby discovery, availability.
+- Auto-block/unlist on recall, expiry, or safety change; notify donor.
+
+Mobile
+- "Donate" from medicine detail -> eligibility -> listing form.
+- My Listings screen (status, edit, cancel).
+- Marketplace tab: search, filters, sort, list with distance/urgency/
+  verified badges, listing detail.
+
+Tests
+- Ineligible medicine cannot be listed, quantity cannot exceed inventory,
+  recall auto-unlists, search/filter/distance correctness, ownership.
+
+Done when
+- Donor lists an eligible medicine on device and another user finds it by
+  search and distance; a recall automatically removes it.
+
+---------------------------------------------------------------------------
+### Module 12 - Request management
+Depends on: 11, 5  (original 12)
+
+Backend
+- DonationRequest model: listing, requester, quantity, message, status
+  (submitted/approved/rejected/cancelled/expired/reserved/completed),
+  history timeline.
+- Submit (safety recheck, availability check, duplicate protection),
+  donor approve/reject (safety recheck), requester cancel, list incoming/
+  outgoing, detail; participant-only access; notifications at each step.
+
+Mobile
+- Request form from listing detail, My Requests (outgoing), Incoming
+  Requests (donor), request detail with timeline and actions.
+
+Tests
+- State machine transitions, duplicate request blocked, non-participant
+  denied, safety change blocks approval, notifications emitted.
+
+Done when
+- Two devices complete submit -> approve/reject -> cancel flows with
+  notifications and correct timelines.
+
+---------------------------------------------------------------------------
+### Module 13 - Reservation, idempotency and transaction reliability
+Depends on: 12  (original 13, 25)
+
+Backend
+- Reservation created on approval: reserved quantity, status, expiry of
+  the reservation window, cancellation, availability updates.
+- Atomic quantity updates (MongoDB transactions/conditional updates),
+  concurrency-safe against competing approvals.
+- Idempotency-Key middleware for all mutating endpoints: stored keys,
+  duplicate detection, cached response replay, `Idempotent-Replayed`
+  response header.
+- Safety and expiry revalidation at reservation.
+- Reservation expiry job releasing quantity.
+
+Mobile
+- Reservation status in request detail, cancel reservation, countdown.
+- API client automatically sends idempotency keys for mutations and
+  retries safely.
+
+Tests
+- Parallel approvals never oversell, idempotent replay returns same
+  response, reservation expiry releases stock, recall during reservation
+  blocks it.
+
+Done when
+- Concurrency tests prove no overselling and reservations work end to end
+  on device.
+
+---------------------------------------------------------------------------
+### Module 14 - Secure QR handover
+Depends on: 13  (original 14)
+
+Backend
+- Handover model bound to reservation, participants, state
+  (ready -> qr_issued -> verified -> receipt_confirmed -> completed /
+  cancelled / failed), timeline.
+- Short-lived signed QR token (random, stored hashed, single-use) with no
+  personal or medicine data; verification attempt limits; reject invalid,
+  expired, wrong transaction, wrong participant, replay.
+- Final safety recheck; atomic completion updating inventory (donor
+  decrement, recipient optional add), listing, request, reservation.
+- Audit events and notifications.
+
+Mobile
+- Donor: start handover, show QR with countdown/regenerate.
+- Recipient: scan QR (camera permission), verification result, confirm
+  receipt; donor confirmation if required.
+- Handover timeline/history screen.
+- Requires live connectivity; clear offline message.
+
+Tests
+- Replay, expiry, wrong participant, wrong transaction, attempt limits,
+  atomic completion, payload contains no sensitive data.
+
+Done when
+- Two devices complete a full donation: request -> approve -> reserve ->
+  QR -> scan -> confirm -> completed, with inventory updated.
+
+---------------------------------------------------------------------------
+### Module 15 - AI inventory insights
+Depends on: 6, 8  (original 6)
+
+Backend
+- Insights service: expiry risk analysis, approaching-expiry
+  prioritization, suggestions (use first, consider donating if eligible,
+  dispose safely), explanation text, confidence; deterministic fallback
+  when AI unavailable; caching and rate limiting.
+
+Mobile
+- Insights card list on Home/Inventory with explanations and actions
+  (open medicine, start donation).
+
+Tests
+- Deterministic fallback output, no clinical advice, recommendations never
+  bypass safety outcomes.
+
+Done when
+- Insights render on device from real inventory with AI on and AI off.
+
+---------------------------------------------------------------------------
+### Module 16 - AI matching and recommendations
+Depends on: 11, 12, 15  (original 11)
+
+Backend
+- Structured compatibility scoring: name, generic/ingredient, strength,
+  form, quantity, expiry urgency, distance, recipient needs, org
+  verification, trust (when available).
+- Recipient needs/wishlist model; donor-side "who needs this" suggestions;
+  recipient-side recommendations; organization matching.
+- Explainable reasons per match; optional natural-language search mapped
+  to structured filters; feedback (helpful/not); AI fallback.
+- Never claims clinical substitution; only exact-match-safe suggestions
+  plus clearly labeled "similar (consult a pharmacist)" where policy allows.
+
+Mobile
+- Needs/wishlist screen, "Recommended for you" section, match reasons,
+  donor suggestions on listing detail, natural-language search box,
+  feedback buttons.
+
+Tests
+- Scoring determinism, explanation presence, safety-blocked listings never
+  recommended, fallback behavior.
+
+Done when
+- Recommendations appear with reasons on device and respond to feedback.
+
+---------------------------------------------------------------------------
+### Module 17 - Trust and reputation
+Depends on: 14, 10  (original 18)
+
+Backend
+- Reviews only after completed handover, one per participant per
+  handover, validation, contact-info filtering, moderation (hide/remove).
+- Metrics: completed transactions, completion rate, response time, safety
+  compliance; badges (Verified Organization, Experienced Donor,
+  Consistent Recipient, Perfect Completion, Highly Responsive, Safety
+  Compliant) with documented criteria and explanations.
+- Recalculation job.
+
+Mobile
+- Leave review after completion, public profile pages (user/org) with
+  metrics, badges, explanations, reviews.
+
+Tests
+- Review eligibility and duplicates, contact filtering, badge criteria.
+
+Done when
+- After a completed donation both parties review each other and badges/
+  metrics update on device.
+
+---------------------------------------------------------------------------
+### Module 18 - Abuse prevention and moderation
+Depends on: 17, 2  (original 19)
+
+Backend
+- Reports (user, listing, review, abuse) with reasons; report queue;
+  trust events; suspicious activity detection (rate anomalies, repeated
+  cancellations, failed QR attempts).
+- Admin actions: investigate, resolve, dismiss, escalate, flag/unflag,
+  suspend, deactivate, recalculate reputation, moderate reviews; self-
+  lockout and last-admin protection; all audited.
+
+Mobile
+- Report buttons on profiles/listings/reviews; admin moderation queue and
+  case detail screens.
+
+Tests
+- Report flow, admin-only actions, anomaly triggers, protections.
+
+Done when
+- A report filed on device is resolved by an admin, with resulting
+  sanctions enforced.
+
+---------------------------------------------------------------------------
+### Module 19 - Impact and analytics
+Depends on: 14, 17  (original 20)
+
+Backend
+- Personal impact: donation count, quantity, trends, monthly/yearly.
+- Platform/org analytics: donation velocity, lifecycle funnel,
+  supply/demand, privacy-safe geography (aggregated, k-anonymity
+  threshold), user/org activity, inventory and expiry/waste risk.
+- Environmental/economic estimates using documented factors; factual vs
+  estimated clearly separated; only completed handovers count.
+- Methodology endpoint.
+
+Mobile
+- Impact screen with charts, methodology screen, share card (no private
+  data), org analytics screen.
+
+Tests
+- Aggregation correctness, only completed counted, small-group suppression.
+
+Done when
+- Impact numbers on device equal values computed from test data.
+
+---------------------------------------------------------------------------
+### Module 20 - Dashboard (full)
+Depends on: 3, 5, 6, 11, 12, 13, 14, 17, 19  (original 2)
+
+Backend
+- `GET /api/v1/dashboard` aggregating real values per role: medicine
+  totals, expiring, expired, active listings, pending/approved requests,
+  reservations, handover status, unread notifications, personal impact,
+  trust summary; organization dashboard; data freshness timestamp.
+
+Mobile
+- Home dashboard with cards, quick actions (add medicine, scan, donate,
+  browse, view requests), loading/empty/stale/offline/error states,
+  organization dashboard variant.
+
+Tests
+- Each card equals its source module values; role-specific composition.
+
+Done when
+- Every card on device shows live values matching source screens; no
+  pending placeholders remain.
+
+---------------------------------------------------------------------------
+### Module 21 - Admin mobile dashboard
+Depends on: 2, 7, 8, 10, 18, 19, 20  (original 21)
+
+Backend
+- Admin overview: users, inventory, verified units, active donations,
+  pending org applications, safety review counts, job/queue status,
+  DB/memory diagnostics, analytics endpoints, user management search.
+- Server-side ADMIN/SUPERADMIN checks; SUPERADMIN-only role changes.
+
+Mobile
+- Admin area (role-gated tab): overview, analytics, org verification
+  queue, safety review, recalls, moderation, trust events, audit logs,
+  system health, user management - linking to screens from earlier
+  modules.
+
+Tests
+- Non-admin denied everywhere, last-admin/self-lockout safeguards, totals
+  correctness.
+
+Done when
+- Admin can operate the whole platform from the mobile admin area.
+
+---------------------------------------------------------------------------
+### Module 22 - Offline mode, network and error resilience
+Depends on: 3, 20  (original 24, 26)
+
+Backend
+- Sync-friendly endpoints: client temporary IDs, version fields for
+  conflict detection, batch sync endpoint, idempotent mutations.
+
+Mobile
+- Connectivity detection (online/offline/reconnecting, backend
+  reachability), offline banner.
+- Persistent query cache with expiry and stale-while-revalidate.
+- Offline inventory create/edit/quantity/delete via persistent mutation
+  queue; pending-sync badges; sync center (status, retry, discard);
+  automatic and manual sync with backoff; temp ID replacement; conflict
+  resolution UI; restart recovery.
+- Timeouts, retry/backoff, and specific UX for 401/403/409/429/5xx.
+- Request submission and QR handover blocked offline with explanation.
+
+Tests
+- Queue persistence across restart, conflict cases, retry/backoff,
+  error mapping tests.
+
+Done when
+- In airplane mode the user edits inventory, restarts the app, reconnects,
+  and changes sync correctly with conflicts surfaced.
+
+---------------------------------------------------------------------------
+### Module 23 - Security hardening and privacy
+Depends on: all functional modules (1-22)  (original 22, 29)
+
+Backend
+- Review: JWT algorithm pinning, token versions, NoSQL injection
+  sanitization, mass-assignment protection, IDOR sweep of every route,
+  privilege escalation tests, QR hashing/attempt limits, upload scanning,
+  secret redaction, security headers, CORS, rate limits per route.
+- Privacy: field minimization in every response, data export and account
+  deletion endpoints, retention jobs, consent records.
+
+Mobile
+- Secure storage audit, no sensitive data in logs, screenshot protection
+  on QR/sensitive screens where appropriate, privacy policy and consent
+  screens, data export/delete account flows.
+
+Tests
+- Automated security test suite (authz matrix for every route, injection
+  payloads), privacy response snapshots.
+
+Done when
+- Security test suite passes, threat model documented, and no
+  critical/high findings remain.
+
+---------------------------------------------------------------------------
+### Module 24 - Performance and optimization
+Depends on: 23  (original 28)
+
+- Index review with explain plans, pagination everywhere, caching for hot
+  reads, load tests (P95/P99 targets defined, e.g. P95 < 300 ms for reads),
+  large inventory/marketplace datasets, mobile startup time, list
+  virtualization, image sizing, OCR time, sync time, memory profiling,
+  error monitoring (e.g. Sentry) on backend and mobile.
+
+Done when
+- Load test report meets targets; mobile performance measured and
+  recorded.
+
+---------------------------------------------------------------------------
+### Module 25 - QA and end-to-end testing
+Depends on: 24  (original 27)
+
+- Full E2E suite (Detox or Maestro) covering every module's flows,
+  regression suite, concurrency and idempotency suites, accessibility
+  audit, device matrix testing.
+- Old prototype QA totals are not evidence.
+
+Done when
+- Full E2E suite green on CI; traceability matrix shows every requirement
+  verified with evidence.
+
+---------------------------------------------------------------------------
+### Module 26 - Production and deployment
+Depends on: 25  (original 30)
+
+Backend
+- Production config, secret manager, managed MongoDB with backups and
+  tested restore, indexes, CORS, headers, rate limits, logging, health,
+  graceful shutdown, background jobs/queues, monitoring and alerts.
+
+Mobile
+- Production API URL, dev/staging/prod profiles, EAS builds, signing,
+  app name/identifier/version, permissions copy, icon, splash, store
+  privacy disclosures, push credentials.
+
+Docs
+- Environment setup, deployment, backup/restore, rollback, incident
+  response, smoke tests, deployment checklist.
+
+Done when
+- Staging and production deployed, smoke tests pass, restore and rollback
+  demonstrated, go/no-go checklist (section 9) signed off.
+
+## 6. Original feature area -> module mapping
+
+| Original feature area | Module |
+| --- | --- |
+| 1 Authentication | 1 |
+| 2 Dashboard | 20 |
+| 3 Inventory | 3 |
+| 4 AI scanner/OCR | 4 |
+| 5 Expiry management | 6 |
+| 6 AI insights | 15 |
+| 7 Donation marketplace | 11 |
+| 8 Safety engine | 8 |
+| 9 Recall intelligence | 7 |
+| 10 Location discovery | 9 |
+| 11 AI matching | 16 |
+| 12 Requests | 12 |
+| 13 Reservation | 13 |
+| 14 QR handover | 14 |
+| 15 Notifications | 5 |
+| 16 Deep linking | 5 |
+| 17 Organization portal | 10 |
+| 18 Trust and reputation | 17 |
+| 19 Abuse/moderation | 18 |
+| 20 Impact/analytics | 19 |
+| 21 Admin dashboard | 21 |
+| 22 Advanced security | 1 (auth parts) + 23 |
+| 23 Audit telemetry | 2 |
+| 24 Offline mode | 22 |
+| 25 Idempotency | 13 |
+| 26 Network resilience | 22 |
+| 27 QA/testing | 25 (plus tests in every module) |
+| 28 Performance | 24 |
+| 29 Privacy | 23 (plus privacy rules in every module) |
+| 30 Production/deployment | 26 |
+
+## 7. Verification matrix (apply to every module where relevant)
+
+| Dimension | Minimum verification |
+| --- | --- |
+| Correctness | Normal flow, empty state, boundaries, invalid input, stale state |
+| Authorization | Anonymous, wrong role, wrong owner, wrong participant, suspended |
+| Safety | Expiry, recall, restricted product, missing data, review required |
+| Concurrency | Competing claims, duplicate requests, repeat callback, double scan |
+| Resilience | Timeout, unavailable dependency, retry, app restart, offline |
+| Privacy | Response fields, logs, push payloads, QR contents, location precision |
+| Accessibility | Screen reader labels, contrast, font scaling, focus order |
+| Observability | Request IDs, structured errors, redacted logs |
+| Data integrity | Indexes, atomic transitions, migrations |
+
+Use synthetic data only in tests and fixtures.
+
+## 8. Traceability record
+
+Keep `docs/traceability.md` with one row per requirement:
+Requirement ID (e.g. `M14-QR-REPLAY`), requirement, module, backend/mobile
+locations, tests, status (Not started / In progress / Blocked / Verified),
+evidence (test run, screenshot/demo, date).
+
+A module is Complete only when all its rows are Verified.
+
+## 9. Production go/no-go checklist
+
+Product and safety
+- Jurisdictions and donation workflows approved by legal/pharmacy experts.
+- Prohibited categories, eligibility rules, recall process, review staffing,
+  appeals documented; AI/OCR limitations visible to users.
+
+Security and privacy
+- Threat model, privacy review, retention/deletion, consent, data export
+  approved; independent security test with critical/high fixed; secrets
+  managed outside source.
+
+Reliability and operations
+- Load and E2E tests pass; backup/restore, rollback, job recovery proven;
+  monitoring, alerts, runbooks, on-call, support ready.
+
+Release
+- Store builds, signing, privacy disclosures, accessibility, device matrix
+  complete; staged rollout and kill switches ready; product owner accepts
+  traceability and known limitations.
+
+## 10. Current project state (carry-over from earlier work)
+
+- Module 0: partially present (workspace, Express app, env validation,
+  health checks, Expo scaffold, shared UI components, Jest for mobile,
+  `npm run db:local` persistent MongoDB). Missing: Docker Compose, lint, CI,
+  debug health screen.
+- Module 1: COMPLETE (backend + mobile + tests: 30 backend tests on real
+  MongoDB, 10 mobile tests, live HTTP smoke run). Outstanding only:
+  on-device/emulator walkthrough (no emulator on the dev machine).
+  Evidence: docs/traceability.md.
+- A dashboard API/screen shell exists; it belongs to Module 20 and will be
+  completed there with real data.

@@ -1,0 +1,1283 @@
+# MediCycle AI - Module-by-Module Build Guide (MERN + Gemini + Cloudinary, $0 cost)
+
+## 0. How to use this guide
+
+This guide is organized as VERTICAL MODULES. Each module is a complete,
+shippable slice: backend (data model, API, jobs), web frontend (React pages,
+routing, state, UX states), tests, and documentation.
+
+When the instruction is "complete mod N", ALL of the following must be true
+for module N before it is reported as complete:
+
+1. Every item under "Backend" is implemented.
+2. Every item under "Frontend" is implemented and reachable from the web UI.
+3. Every item under "Tests" exists and passes.
+4. Every item under "Done when" is demonstrated with evidence.
+5. The Universal Definition of Done (section 3) is satisfied.
+6. Nothing in the module requires a paid plan, a credit card, or a paid
+   API call (section 2.2).
+
+If anything cannot be finished (missing external service, policy decision,
+credentials, device, or a free-tier limit), the module is reported as
+BLOCKED with the exact reason, never as complete. Placeholder data,
+mock-only flows, TODO stubs, or "pending integration" cards do not count as
+complete.
+
+Modules are numbered in BUILD ORDER. A module may only start once its
+"Depends on" modules are complete. Section 6 maps the original 30 feature
+areas to these modules so no functionality is lost.
+
+Status reporting format (when asked "current status"): exactly five lines -
+two previous modules, the current module, and the next two - each line only
+"Module N - <status>". Statuses: Not started, In progress, Blocked, Complete.
+
+## 1. Product summary
+
+MediCycle AI helps people and organizations track household/organizational
+medicines, prevent waste through expiry management, and safely redistribute
+eligible unexpired medicines through a verified donation marketplace with
+secure QR handover, trust, recall awareness, and impact analytics.
+
+It is delivered as a responsive, installable web app (PWA) that works on
+phones, tablets, and desktops. No app-store accounts are needed.
+
+Core principles:
+- Safety rules decide eligibility. AI (Gemini) and OCR only extract and
+  recommend. They never override safety rules and never claim clinical
+  equivalence or substitution.
+- The user confirms all AI/OCR-extracted data.
+- Privacy by default: approximate location, minimal push/QR payloads, no
+  secrets or tokens in logs, and no personal data sent to Gemini.
+- Every metric shown comes from authoritative data; no fabricated values.
+- Server-side authorization on every protected route; ownership checks
+  prevent IDOR.
+- Zero cost: every service runs on a free tier with in-app guardrails that
+  keep usage under the free limits (section 2.2).
+
+Roles: USER (donor/recipient), ORG_MEMBER, ORG_ADMIN, ADMIN, SUPERADMIN.
+
+## 2. Technology stack
+
+### 2.1 MERN stack
+
+- Monorepo: npm workspaces (`apps/backend`, `apps/web`, `packages/shared`),
+  TypeScript strict everywhere. `packages/shared` holds Zod schemas, enums,
+  and types used by both backend and frontend.
+- M - MongoDB: MongoDB Atlas M0 (free cluster) for staging/production;
+  local MongoDB via Docker Compose (single-node replica set so
+  transactions work) or MongoDB Community Server; Mongoose ODM.
+- E - Express 5 on Node.js (current LTS): Zod validation, JWT (HS256 pinned,
+  short-lived access token + rotating refresh token in an httpOnly cookie),
+  bcryptjs, Helmet (incl. CSP), CORS allow-list, cookie-parser,
+  express-rate-limit, pino + pino-http with redaction, multer (memory
+  storage, size limits) + file-type (magic-byte checks) for uploads.
+  Note: `express-mongo-sanitize` is not compatible with Express 5
+  (`req.query` is read-only); use strict Zod schemas plus
+  `mongoose.set('sanitizeFilter', true)` and a small key sanitizer instead.
+- R - React (Vite + TypeScript): React Router, TanStack Query (with
+  IndexedDB persistence), Zustand, Axios, React Hook Form + Zod, Tailwind
+  CSS, vite-plugin-pwa (Workbox service worker, web app manifest), Dexie
+  (IndexedDB) for the offline mutation queue, Recharts for charts,
+  `qrcode.react` (show QR), `@zxing/browser` or `qr-scanner` (scan QR),
+  `browser-image-compression` + an image cropper, `tesseract.js` (free
+  in-browser OCR fallback).
+- N - Node.js runtime for backend, scripts, and jobs.
+- AI: Google Gemini API via the official `@google/genai` SDK, free tier key
+  from Google AI Studio, model set by `GEMINI_MODEL` (use a Flash or
+  Flash-Lite model available on the free tier). Called ONLY from the
+  backend, behind a provider interface with structured JSON output
+  (`responseMimeType: application/json` + `responseSchema`), Zod
+  validation of every response, and a deterministic fallback.
+- Cloud media storage: Cloudinary free plan via the `cloudinary` Node SDK
+  (server-side signed uploads only; API secret never leaves the backend).
+- Push notifications: standard Web Push with VAPID keys via the `web-push`
+  npm package (no Firebase/FCM account or paid service needed).
+- Maps/geocoding: browser Geolocation API; OpenStreetMap Nominatim for
+  manual-area geocoding (server-side, cached, max 1 request/second, custom
+  User-Agent per its usage policy); optional Leaflet + OSM tiles with
+  attribution.
+- Tests: Vitest + Supertest + mongodb-memory-server (MongoMemoryReplSet for
+  transactions) for backend; Vitest + React Testing Library + MSW for the
+  frontend; Playwright (+ @axe-core/playwright) for E2E and accessibility;
+  k6 or autocannon for load tests.
+- Ops: Docker Compose for local MongoDB, GitHub Actions for CI and scheduled
+  jobs/backups, Render free web service for hosting (Express serves the
+  API and the built React app from one origin), UptimeRobot free for
+  uptime checks, Sentry free Developer plan (optional) for error monitoring.
+
+### 2.2 Free-of-cost rules (mandatory)
+
+The project must run at $0. Free-tier limits change, so verify the current
+limits on each provider's pricing page when creating accounts and record
+them in `docs/free-tier-limits.md`.
+
+| Need | Free service | Key limits to respect (verify at signup) |
+| --- | --- | --- |
+| Database | MongoDB Atlas M0 | 512 MB storage, shared throughput, no automated backups |
+| AI | Gemini API free tier (Google AI Studio key) | Per-model requests/minute and requests/day caps; free-tier prompts may be used by Google to improve products |
+| Media | Cloudinary free plan | Monthly credit allowance shared by storage, bandwidth, and transformations; max file size per upload |
+| Hosting | Render free web service | Sleeps after ~15 min idle (cold start), monthly free instance-hours shared by all free services, 512 MB RAM |
+| CI, cron, backups | GitHub Actions | Free for public repos; monthly minutes cap for private repos |
+| Push | Web Push (VAPID) | Free; iOS requires the PWA to be installed to the home screen (iOS 16.4+) |
+| Geocoding | OpenStreetMap Nominatim | 1 request/second, caching required, attribution |
+| Uptime | UptimeRobot free | 5-minute checks |
+| Errors (optional) | Sentry Developer plan | Monthly event cap |
+| Domain/HTTPS | `*.onrender.com` subdomain | Free HTTPS; do not buy a custom domain |
+
+Rules:
+- Never attach a billing account or credit card to Google AI Studio /
+  Google Cloud, MongoDB Atlas, Cloudinary, or Render. A Gemini key from a
+  project with billing enabled is a PAID key - do not use it.
+- Never use paid-only or billing-required services: Google Cloud Vision,
+  Google Maps Platform, Firebase Blaze, Twilio/SMS, Atlas paid tiers or
+  backup add-ons, Render paid instances, Apple/Google app stores.
+- Guardrails in code (configurable via env, enforced server-side):
+  - `AiUsage` collection counts Gemini calls per minute/day globally and per
+    user; requests above `GEMINI_RPM_LIMIT` / `GEMINI_RPD_LIMIT` /
+    `GEMINI_USER_DAILY_LIMIT` skip Gemini and use the deterministic
+    fallback. Set limits below the published free caps.
+  - `AiCache` collection (TTL index) caches Gemini results by input hash.
+  - Uploads are compressed and resized in the browser (max ~1600 px,
+    ~1 MB), validated again on the server (`MAX_UPLOAD_MB`), and uploaded
+    with eager, named transformations only. Enable Cloudinary "strict
+    transformations" so arbitrary on-the-fly transformations are refused.
+  - Per-user upload quota (`UPLOAD_USER_DAILY_LIMIT`).
+  - Cloudinary assets are deleted when their medicine, document, or account
+    is deleted (no orphaned storage); a weekly job removes orphans.
+  - Admin system health (Module 21) shows Cloudinary usage (Admin API
+    `usage`), Gemini usage counters, and Atlas storage size, with warnings
+    at 80% of the configured limits.
+- Jobs do not rely on an always-on server: GitHub Actions scheduled
+  workflows call secured job endpoints, which also wakes the sleeping
+  Render service. Only ONE Render service may be kept warm (uptime pings)
+  so the free instance-hour budget is not exceeded; staging is allowed to
+  sleep.
+- Load tests run against the LOCAL stack only, never against Atlas M0,
+  Render, Cloudinary, or Gemini free tiers.
+- Gemini privacy rule: never send names, emails, phone numbers, user/org
+  IDs, addresses, or coordinates to Gemini. Send only medicine label
+  images (after the user crops out patient/pharmacy labels) or
+  de-identified structured medicine data.
+
+### 2.3 Repository layout
+
+```
+medicycle/
+  apps/
+    backend/   Express API (src/modules/<module>/{model,routes,service,schemas}.ts),
+               src/jobs, src/providers (gemini, cloudinary, webpush, geocode)
+    web/       React + Vite PWA (src/pages, src/features/<module>, src/components,
+               src/api, src/sw), public/manifest icons
+  packages/
+    shared/    Zod schemas, enums, types, error codes
+  docs/        traceability.md, api.md, free-tier-limits.md, threat-model.md, runbooks
+  .github/workflows/  ci.yml, jobs.yml (scheduled), backup.yml
+  docker-compose.yml  local MongoDB (replica set rs0)
+  render.yaml         Render blueprint
+  .env.example
+```
+
+### 2.4 Configuration (`.env.example`, grows per module)
+
+```
+NODE_ENV=development
+PORT=4000
+APP_ORIGIN=http://localhost:5173
+MONGODB_URI=mongodb://localhost:27017/medicycle?replicaSet=rs0
+JWT_ACCESS_SECRET=           # >= 32 random chars, rejected if placeholder
+JWT_REFRESH_SECRET=          # >= 32 random chars, rejected if placeholder
+ACCESS_TOKEN_TTL=15m
+REFRESH_TOKEN_TTL=30d
+JOB_SECRET=                  # shared secret for GitHub Actions job calls
+GEMINI_API_KEY=              # Google AI Studio key from a project WITHOUT billing
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_RPM_LIMIT=8
+GEMINI_RPD_LIMIT=200
+GEMINI_USER_DAILY_LIMIT=20
+CLOUDINARY_CLOUD_NAME=
+CLOUDINARY_API_KEY=
+CLOUDINARY_API_SECRET=
+CLOUDINARY_FOLDER=medicycle/dev
+MAX_UPLOAD_MB=2
+UPLOAD_USER_DAILY_LIMIT=30
+VAPID_PUBLIC_KEY=            # npx web-push generate-vapid-keys
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=mailto:you@example.com
+NOMINATIM_USER_AGENT=MediCycle/1.0 (you@example.com)
+SENTRY_DSN=                  # optional
+# web (Vite)
+VITE_API_URL=/api/v1
+VITE_VAPID_PUBLIC_KEY=
+```
+
+Example limit values are placeholders; set them below the free caps you
+recorded in `docs/free-tier-limits.md`.
+
+## 3. Universal Definition of Done (applies to every module)
+
+Backend
+- Mongoose models with validation and required indexes.
+- Zod-validated request bodies/params/queries (schemas from
+  `packages/shared`); consistent error envelope
+  `{ error: { code, message, details?, requestId } }`.
+- Authentication and role/ownership authorization on every protected route.
+- Business state transitions are explicit and atomic (Mongo transactions or
+  conditional updates) where they touch multiple documents or quantities.
+- Security/audit events emitted for sensitive actions (after Module 2).
+- No secrets, tokens, passwords, or exact coordinates in logs.
+- Any Gemini or Cloudinary call goes through its provider interface, obeys
+  the free-tier guardrails, and has a tested fallback/error path.
+
+Frontend (React web app)
+- Every feature reachable through navigation; no dead buttons or links.
+- Loading, empty, error, and success states for every page; forms show
+  field-level validation errors and server errors.
+- Uses the shared API client (token refresh, error mapping).
+- Accessible: semantic HTML, labels, keyboard navigation, visible focus,
+  WCAG 2.1 AA contrast, respects browser zoom/text size.
+- Responsive from 360 px phones to desktop; works in current Chrome, Edge,
+  Firefox, and Safari (desktop and mobile).
+
+Tests
+- Backend unit tests for business rules.
+- Backend integration tests against a real MongoDB (mongodb-memory-server or
+  Docker) covering happy path, validation errors, unauthorized, wrong role,
+  wrong owner, and edge cases from the verification matrix (section 7).
+- Gemini, Cloudinary, Web Push, and Nominatim are replaced by fakes in
+  automated tests (no external calls, no quota use in CI).
+- Frontend component tests for key pages/forms (RTL + MSW).
+- Manual (or Playwright) walk-through of the module's user flows in a
+  desktop browser and a mobile-viewport browser, recorded in the module's
+  evidence notes.
+
+Quality gates
+- `npm run typecheck`, `npm run lint`, `npm test`, backend build, and web
+  production build (`vite build`) all pass.
+- README/API docs updated for new endpoints, env vars, and pages.
+- `.env.example` updated for any new configuration.
+- Traceability record (section 8) updated with evidence.
+
+## 4. Policy decisions required (Phase 0, before Module 8 goes live)
+
+These do not block early modules but must be resolved before any real
+donation is allowed in production:
+- Target jurisdictions and whether peer-to-peer medicine donation is legal.
+- Prohibited categories (controlled substances, prescription-only,
+  refrigerated, opened liquids, etc.).
+- Minimum remaining shelf life for donation (default proposal: 90 days).
+- Recall data sources and review staffing.
+- Organization verification documents required.
+- Data retention, deletion, consent, and age requirements.
+- Acceptance that Gemini free-tier usage terms apply (no personal data
+  sent; users informed in the privacy policy).
+Until decided, the safety engine uses the conservative defaults stated in
+Module 8 and the app shows a "pilot/test only" notice.
+
+## 5. Modules (build order)
+
+---------------------------------------------------------------------------
+### Module 0 - Project foundation
+Depends on: none
+
+Backend
+- npm workspaces, TypeScript strict config, ESLint/Prettier, scripts
+  (dev/build/test/typecheck/lint) at root and per workspace.
+- `packages/shared` with the error envelope type, error codes, and the
+  first shared Zod schemas.
+- Env loading and validation with Zod (rejects missing/placeholder secrets,
+  short JWT secrets), `.env.example`.
+- Express 5 app: `trust proxy` (Render), Helmet with CSP (allow
+  `res.cloudinary.com` images), CORS allow-list, JSON size limit, request
+  ID, pino redacting logger, global rate limit, 404 and error handlers with
+  the standard error envelope.
+- In production, Express serves `apps/web/dist` with SPA fallback (single
+  origin for API + app, so auth cookies are first-party).
+- MongoDB connection with retry, graceful shutdown (SIGTERM).
+- `/health/live` and `/health/ready` (ready reflects DB state).
+- Docker Compose for local MongoDB as a single-node replica set (`rs0`).
+
+Frontend
+- Vite + React + TypeScript app, React Router, Tailwind theme/design tokens,
+  reusable components (Button, TextField, Card, Page, LoadingState,
+  EmptyState, ErrorState, Banner, Modal, Toast).
+- `VITE_API_URL`, Vite dev proxy `/api` -> `http://localhost:4000`, Axios
+  client with error mapping to the shared error codes.
+- TanStack Query client and a global React error boundary.
+- PWA basics: manifest (name, icons, theme color), service worker
+  precaching the app shell, install prompt.
+- Dev-only `/debug` page showing backend health.
+
+Tests
+- Health endpoint tests, error envelope tests, env validation tests.
+- Component tests for shared UI components.
+- GitHub Actions CI workflow running all quality gates on push/PR.
+
+Done when
+- `docker compose up -d` + `npm run dev` brings up the backend connected to
+  Mongo, readiness returns 200; the web app at `http://localhost:5173`
+  shows the backend health status on `/debug`; `npm run build` produces a
+  single Express server that serves both the API and the built app.
+
+---------------------------------------------------------------------------
+### Module 1 - Authentication and account management
+Depends on: 0  (covers original features 1 and auth parts of 22)
+
+Backend
+- User model: name, email (unique, normalized), passwordHash, role, status
+  (active/suspended/deactivated), tokenVersion, failedLoginCount, lockUntil,
+  profile fields (phone optional, avatar optional, approximate area).
+- Session/refresh-token model: hashed token, family ID, device info (parsed
+  user agent), expiry, revokedAt, TTL index on expiry.
+- Tokens: access token (JWT HS256, ~15 min) returned in the JSON body and
+  kept in memory by the web app; refresh token in an httpOnly, Secure,
+  SameSite=Strict cookie scoped to `/api/v1/auth`.
+- CSRF protection for cookie-based endpoints (refresh/logout): Origin check
+  against the allow-list plus a required custom header.
+- Endpoints: register, login, refresh (rotation + reuse detection revoking
+  the family, with a short grace window for the just-rotated token to
+  tolerate multi-tab races), logout, logout-all, get/update profile,
+  change password (revokes other sessions, bumps tokenVersion), deactivate
+  account, list active sessions, revoke a session.
+- Avatar upload to Cloudinary (validated, resized, old asset deleted).
+- Failed-login tracking, lockout, auth-specific rate limits.
+- Middleware: authenticate (JWT HS256 pinned, tokenVersion, session,
+  status), requireRole, admin-only route example (`/api/v1/admin/ping`).
+- Admin endpoints: suspend/unsuspend user, with self-lockout and
+  last-admin protection.
+- Privileged roles can never be self-assigned at registration.
+- Seed script to create the first SUPERADMIN from env/CLI (not via API).
+
+Frontend
+- Pages: Welcome/landing, Login, Register, Forgot password/help info,
+  Profile (view/edit, avatar), Change Password, Active Sessions (list,
+  revoke, logout all), Deactivate Account (with confirmation), Settings.
+- Session restore on page load via `/auth/refresh`; automatic refresh on
+  401; cross-tab refresh serialization (Web Locks API) and logout sync
+  (BroadcastChannel); forced sign-out on refresh failure, suspension, or
+  deactivation with a clear message.
+- Tokens never stored in localStorage/sessionStorage.
+- Protected routes (redirect to login with a safe relative `next` param),
+  public routes; lockout and rate-limit messages shown clearly.
+- App shell: top bar + responsive nav (bottom nav on mobile, side nav on
+  desktop): Home, Inventory, Marketplace, Notifications, Profile (sections
+  for later modules show a "coming in Module N" page only until built).
+
+Tests
+- Integration (real Mongo): register, duplicate email, login success/fail,
+  lockout and unlock, refresh rotation, refresh reuse revokes family,
+  grace window, CSRF header/Origin required, logout, logout-all, change
+  password invalidates old tokens, deactivated and suspended users
+  rejected, role checks, last-admin protection, profile update ownership.
+- Frontend: login/register form validation, session restore, refresh flow,
+  sign-out on 401 after failed refresh.
+
+Done when
+- In a browser a user can register, log in, edit profile and avatar,
+  change password, see and revoke sessions, log out everywhere, and
+  deactivate; all backed by real MongoDB and verified by tests.
+
+---------------------------------------------------------------------------
+### Module 2 - Audit and security telemetry
+Depends on: 1  (original 23)
+
+Backend
+- AuditEvent model: actor, action, entity type/id, severity
+  (INFO/WARNING/HIGH/CRITICAL), requestId, IP hash, user-agent family,
+  metadata (redacted), createdAt; append-only with hash chaining for tamper
+  evidence.
+- Audit service used by auth (logins, failures, lockouts, password change,
+  logout-all, suspension), admin actions, and authorization denials
+  (IDOR/forbidden).
+- Admin endpoint: list/filter (actor, action, entity, severity, date),
+  cursor pagination; verify chain integrity endpoint.
+- Storage budget: keep audit metadata small; document retention so the
+  collection fits in Atlas M0.
+
+Frontend
+- Admin-only "Audit Log" page: filters, severity chips, infinite scroll,
+  event detail drawer. Hidden for non-admin roles (and blocked server-side).
+- User "Security activity" page showing own recent security events.
+
+Tests
+- Events are written for each auth action; secrets are redacted; non-admin
+  denied; chain tampering is detected; pagination and filters.
+
+Done when
+- Admin in the browser can browse and filter real audit events produced by
+  Module 1 actions; normal users see their own security activity.
+
+---------------------------------------------------------------------------
+### Module 3 - Medicine inventory
+Depends on: 1, 2  (original 3)
+
+Backend
+- Medicine model: owner (user or organization), name, genericName/active
+  ingredient, strength, form, manufacturer, batchNumber, expiryDate,
+  quantity + unit, packagingCondition (sealed/opened/damaged), notes,
+  image (Cloudinary publicId, version, width/height - not a raw URL),
+  source (manual/scan), status (active/consumed/discarded/donated/
+  reserved), timestamps.
+- Image upload: multer memory storage with size limit, magic-byte type
+  check (JPEG/PNG/WebP only), then Cloudinary upload_stream into
+  `${CLOUDINARY_FOLDER}/medicines` with `type: authenticated`, random
+  public ID, eager thumbnail/detail transformations. Backend returns
+  signed delivery URLs only to users authorized to view the medicine.
+  Replacing or deleting an image deletes the old Cloudinary asset.
+- CRUD, update quantity, soft delete, search (name/generic, text index),
+  filters (form, status, expiry window), sort (expiry, name, created),
+  pagination, stats endpoint (counts by status, total quantity).
+- Ownership enforcement on every operation.
+
+Frontend
+- Inventory list with search, filter panel, sort, refresh, pagination
+  (or infinite scroll), empty state.
+- Add/Edit medicine form (all fields, date picker, image from file or
+  camera via `<input accept="image/*" capture="environment">`, in-browser
+  compression before upload), medicine detail page, quantity adjust,
+  delete with confirmation.
+- Inventory statistics summary on the inventory page.
+
+Tests
+- CRUD, validation, ownership (IDOR blocked), search/filter/sort/paginate,
+  stats correctness, image validation (type, size, spoofed extension),
+  Cloudinary fake called/cleaned up correctly; frontend form tests.
+
+Done when
+- User can fully manage their inventory in the browser with images stored
+  in Cloudinary, and all operations persist in MongoDB.
+
+---------------------------------------------------------------------------
+### Module 4 - AI scanner and OCR (Gemini)
+Depends on: 3  (original 4)
+
+Backend
+- `POST /api/v1/scan` (multipart image) behind a `ScanProvider` interface.
+  Primary provider: Gemini multimodal with a fixed prompt and a
+  `responseSchema` returning name, genericName, strength, form,
+  manufacturer, batchNumber, expiryDate (raw + normalized), quantity, raw
+  text, and per-field confidence.
+- Gemini output is treated as untrusted: Zod-validated, label text is
+  never executed as instructions (prompt-injection safe prompt design),
+  unknown fields dropped.
+- Deterministic parsers (shared with the fallback path) for expiry date
+  formats (MM/YY, MM/YYYY, EXP 03-2027, Mar 2027, etc.), batch/lot, and
+  manufacturer; final confidence combines model confidence with parser
+  agreement; flags low-confidence/invalid fields.
+- `POST /api/v1/scan/parse-text` runs only the deterministic parsers on raw
+  text (used by the in-browser Tesseract fallback).
+- Free-tier guardrails: AiUsage limits, AiCache by image hash, per-user
+  daily scan limit; when Gemini is unavailable, over quota, or times out,
+  respond with a typed `AI_UNAVAILABLE` result telling the client to use
+  the fallback. Scan images are not stored unless the user saves the
+  medicine.
+
+Frontend
+- Camera page: live camera via `getUserMedia` (rear camera) with permission
+  handling, plus file/gallery picker; capture, retake, crop (user is told
+  to crop out patient/pharmacy labels), blur/quality hint, compression.
+- Review page: extracted fields pre-filled, low-confidence highlights,
+  manual correction, explicit "I confirm" step, then saves to inventory
+  with `source=scan` (image uploaded to Cloudinary at save time).
+- Fallback: if Gemini is unavailable, run `tesseract.js` in the browser and
+  send the text to `/scan/parse-text`; if that also fails, open the manual
+  entry form pre-filled with whatever is available.
+- Clear message that the scan is an aid and the user is responsible for
+  verifying.
+
+Tests
+- Parser unit tests (many date formats, garbage text), confidence
+  thresholds, Gemini fake returning valid/invalid/malicious JSON, quota
+  exceeded -> fallback, provider timeout -> fallback, permission denied
+  flow.
+
+Done when
+- In a phone browser, the user scans a medicine pack, corrects fields,
+  confirms, and sees it in inventory; with Gemini disabled the Tesseract
+  and manual fallbacks still work.
+
+---------------------------------------------------------------------------
+### Module 5 - Notifications and deep linking
+Depends on: 1  (original 15, 16)
+
+Backend
+- PushSubscription model (user, endpoint, keys, user agent, lastSeen);
+  subscribe/refresh/unsubscribe; cleanup on logout and on 404/410 responses
+  from the push service; multi-device.
+- Notification model (user, type, title, body, data, readAt, TTL for old
+  read items); list, unread count, mark read/all read.
+- Notification preferences per category.
+- Push sender service using `web-push` with VAPID keys and minimal payloads
+  (no medicine names or personal data when sensitive; just IDs/types and a
+  generic title).
+- Notification service API used by later modules to emit typed events
+  (expiry, donation, request, approval, reservation, handover, completion,
+  safety/recall, organization, security).
+- Security notifications for new-device login and password change.
+
+Frontend
+- Permission prompt only after a user action, with rationale; subscribe
+  with the VAPID public key; resubscribe on change; unsubscribe on logout.
+  iOS users are guided to "Add to Home Screen" first.
+- Service worker `push` handler shows the notification;
+  `notificationclick` focuses an open tab or opens the deep-link URL.
+- Notification Center: list, unread badge (polling with TanStack Query
+  `refetchInterval` + refetch on focus), mark read, empty state.
+- Preferences page.
+- Deep links are normal app URLs (`/inventory/:id`, `/donations/:id`,
+  `/requests/:id`, `/handovers/:id`, `/admin/...`); auth-aware (redirect to
+  login then continue, `next` limited to same-origin relative paths),
+  unauthorized, invalid/stale target, and offline handling; refetch data
+  after navigation.
+
+Tests
+- Subscription lifecycle, expired subscription cleanup, payload
+  minimization, preferences respected, unread counts, deep link route
+  guard and `next` open-redirect tests.
+
+Done when
+- A password change in one browser produces a push and an in-app
+  notification in another browser/device; clicking it opens the correct
+  page.
+
+---------------------------------------------------------------------------
+### Module 6 - Smart expiry management
+Depends on: 3, 5  (original 5)
+
+Backend
+- Computed expiry status: safe / expiring_soon (<=30 days) / expired,
+  days remaining (timezone-aware, user timezone stored); stored and
+  refreshed by a daily job.
+- Job runner: jobs are plain functions callable from
+  `POST /internal/jobs/:name` (requires `JOB_SECRET` header, constant-time
+  compare, not exposed in the web app), from `npm run job <name>` locally,
+  and from a GitHub Actions scheduled workflow in staging/production. A
+  Mongo-based job lock prevents overlapping runs; last run status is
+  stored.
+- Job sends warnings at 30, 15, 7 days and on expiry (deduplicated per
+  medicine per threshold), and updates statuses.
+- Expiry endpoints: grouped buckets, sort/filter by urgency.
+- Donation urgency score used later by the marketplace.
+
+Frontend
+- Expiry page: buckets (expired, 7, 15, 30 days, safe), color + text status
+  badges in inventory list and detail, filter by expiry status.
+- Notifications deep-link to the medicine.
+
+Tests
+- Boundary dates (timezone, day 30/15/7/0), job idempotency, job lock,
+  job endpoint rejects missing/wrong secret, no duplicate reminders,
+  status transitions.
+
+Done when
+- With seeded synthetic medicines, running the job (locally and via the
+  GitHub Actions workflow) produces correct statuses and exactly one
+  notification per threshold in the browser.
+
+---------------------------------------------------------------------------
+### Module 7 - Recall intelligence
+Depends on: 3, 5, 2  (original 9)
+
+Backend
+- Recall model: source, reference, product name, generic, manufacturer,
+  batch numbers, severity, status (active/resolved), dates.
+- Admin CRUD + CSV/JSON import (`csv-parse`, size-limited, validated);
+  optional scheduled fetch from a configured free official source via the
+  job runner.
+- Matching engine (name/generic/manufacturer/batch, normalized) flags
+  inventory items; propagates status to affected medicines; notifies
+  owners; audit trail; review workflow for uncertain matches. Gemini is
+  NOT used to decide matches.
+- Hooks for later rechecks of listings and pending transactions.
+
+Frontend
+- Recall badge/banner on affected medicines with details and guidance.
+- Recalls list page for users (relevant to them).
+- Admin recall management pages (create/import/edit/resolve, review
+  uncertain matches).
+
+Tests
+- Matching precision cases, batch-specific vs product-wide recalls,
+  propagation, notifications, admin authorization, malformed import files.
+
+Done when
+- Admin creates or imports a recall in the browser; matching users'
+  medicines are flagged and owners are notified.
+
+---------------------------------------------------------------------------
+### Module 8 - Medicine safety engine
+Depends on: 6, 7  (original 8)
+
+Backend
+- Deterministic rule engine with versioned rules: expiry and minimum
+  shelf life, recall, restricted/prohibited categories, packaging condition,
+  missing required info, data quality, OCR confidence, conflicting data.
+- Outcomes: eligible, warning, review_required, ineligible, blocked; each
+  with machine-readable reasons and human-readable explanations.
+- Safety review queue for review_required items (admin approve/reject
+  with notes, audited).
+- Exposed `evaluate()` used at: donation creation, request submission,
+  donor approval, reservation, handover start, handover completion.
+- AI (Gemini) outputs cannot change outcomes; the engine never calls
+  Gemini.
+
+Frontend
+- "Check donation eligibility" on medicine detail showing outcome and
+  reasons.
+- Admin safety review queue pages.
+- Pilot/test notice when policy decisions are unresolved.
+
+Tests
+- Rule-by-rule unit tests, combined cases, rule versioning, review flow,
+  authorization.
+
+Done when
+- Eligibility checks in the browser match the rule tests for every
+  outcome, and review-required items flow through the admin queue.
+
+---------------------------------------------------------------------------
+### Module 9 - Location discovery
+Depends on: 1  (original 10)
+
+Backend
+- Store approximate location (rounded coordinates/geohash, GeoJSON point
+  with 2dsphere index) for users, organizations, listings; never return
+  exact coordinates to other users.
+- Manual area geocoding via Nominatim (server-side only, 1 req/s
+  throttle, custom User-Agent, results cached in Mongo, attribution shown).
+- Nearby query (`$geoNear`) with distance ranking and radius, returning
+  approximate distance buckets.
+
+Frontend
+- Location permission flow via the Geolocation API (HTTPS or localhost
+  only), denied/unavailable handling, manual area entry fallback with
+  search, privacy explanation, update location from settings.
+- Optional Leaflet + OSM map showing approximate areas only.
+
+Tests
+- Coordinate rounding, nearby ordering, no exact coordinate leakage,
+  geocoder throttle/cache, fallbacks.
+
+Done when
+- User sets location via browser GPS or manual area and backend nearby
+  queries return correctly ranked approximate results.
+
+---------------------------------------------------------------------------
+### Module 10 - Organization portal
+Depends on: 1, 2, 5, 9  (original 17)
+
+Backend
+- Organization model: type (NGO/pharmacy/charity/community/other
+  approved), details, address (approximate public area), documents,
+  verification status (pending/verified/rejected/suspended), members with
+  roles (ORG_ADMIN/ORG_MEMBER).
+- Onboarding/registration, profile edit, logo upload, document upload,
+  member invite (by email of an existing user, in-app invite) / remove,
+  settings, activity feed.
+- Documents (PDF/JPEG/PNG, size-limited, magic-byte checked) stored in
+  Cloudinary as `type: authenticated` under
+  `${CLOUDINARY_FOLDER}/org-docs`; they are only served through an
+  authorized backend endpoint (org admins + platform admins), never as
+  public URLs.
+- Admin verification queue: review documents, approve/reject with notes,
+  emergency suspension (audited, notified).
+- Organization-owned inventory (Module 3 owner=org) and scoped
+  authorization.
+- Public organization discovery (verified only), verified badge.
+
+Frontend
+- Create organization flow, org profile, documents upload, members,
+  settings, org/personal inventory switcher, verification status page.
+- Admin verification queue pages with document viewer.
+- Organization discovery list/detail with verified badge.
+
+Tests
+- Org-scoped authorization, member roles, verification lifecycle,
+  suspended org blocked, document validation, documents not accessible to
+  non-members.
+
+Done when
+- A user creates an org, uploads documents, an admin verifies it in the
+  browser, and the verified badge appears in discovery.
+
+---------------------------------------------------------------------------
+### Module 11 - Donation marketplace
+Depends on: 3, 6, 8, 9, 10  (original 7)
+
+Backend
+- DonationListing model: medicine ref, donor (user/org), quantity
+  available, details, status (draft/active/paused/reserved_partial/
+  fulfilled/cancelled/blocked/expired), safety snapshot, approximate
+  location, optional listing photo (signed URL for viewers).
+- Create from inventory (runs safety engine), edit where allowed, cancel,
+  donor listing history.
+- Browse/search/filter (name, form, distance, expiry urgency, verified
+  donor), sort, pagination, nearby discovery, availability.
+- Auto-block/unlist on recall, expiry, or safety change; notify donor.
+
+Frontend
+- "Donate" from medicine detail -> eligibility -> listing form.
+- My Listings page (status, edit, cancel).
+- Marketplace page: search, filters, sort, list/grid with distance/
+  urgency/verified badges, listing detail.
+
+Tests
+- Ineligible medicine cannot be listed, quantity cannot exceed inventory,
+  recall auto-unlists, search/filter/distance correctness, ownership.
+
+Done when
+- Donor lists an eligible medicine in the browser and another user finds it
+  by search and distance; a recall automatically removes it.
+
+---------------------------------------------------------------------------
+### Module 12 - Request management
+Depends on: 11, 5  (original 12)
+
+Backend
+- DonationRequest model: listing, requester, quantity, message, status
+  (submitted/approved/rejected/cancelled/expired/reserved/completed),
+  history timeline.
+- Submit (safety recheck, availability check, duplicate protection),
+  donor approve/reject (safety recheck), requester cancel, list incoming/
+  outgoing, detail; participant-only access; notifications at each step.
+
+Frontend
+- Request form from listing detail, My Requests (outgoing), Incoming
+  Requests (donor), request detail with timeline and actions.
+
+Tests
+- State machine transitions, duplicate request blocked, non-participant
+  denied, safety change blocks approval, notifications emitted.
+
+Done when
+- Two browsers (two users) complete submit -> approve/reject -> cancel flows
+  with notifications and correct timelines.
+
+---------------------------------------------------------------------------
+### Module 13 - Reservation, idempotency and transaction reliability
+Depends on: 12  (original 13, 25)
+
+Backend
+- Reservation created on approval: reserved quantity, status, expiry of
+  the reservation window, cancellation, availability updates.
+- Atomic quantity updates (MongoDB transactions + conditional updates such
+  as `{ quantityAvailable: { $gte: n } }`), concurrency-safe against
+  competing approvals.
+- Idempotency-Key middleware for all mutating endpoints: stored keys
+  (TTL index), request fingerprint check, duplicate detection, cached
+  response replay, `Idempotent-Replayed` response header.
+- Safety and expiry revalidation at reservation.
+- Reservation expiry job (job runner) releasing quantity.
+
+Frontend
+- Reservation status in request detail, cancel reservation, countdown.
+- API client automatically sends idempotency keys (`crypto.randomUUID()`)
+  for mutations and retries safely.
+
+Tests
+- Parallel approvals never oversell, idempotent replay returns same
+  response, mismatched fingerprint rejected, reservation expiry releases
+  stock, recall during reservation blocks it.
+
+Done when
+- Concurrency tests prove no overselling and reservations work end to end
+  in the browser.
+
+---------------------------------------------------------------------------
+### Module 14 - Secure QR handover
+Depends on: 13  (original 14)
+
+Backend
+- Handover model bound to reservation, participants, state
+  (ready -> qr_issued -> verified -> receipt_confirmed -> completed /
+  cancelled / failed), timeline.
+- Short-lived QR token (crypto-random, stored hashed, single-use) with no
+  personal or medicine data; plus a short manual code (hashed,
+  attempt-limited) for devices without a camera; verification attempt
+  limits; reject invalid, expired, wrong transaction, wrong participant,
+  replay.
+- Final safety recheck; atomic completion (transaction) updating inventory
+  (donor decrement, recipient optional add), listing, request,
+  reservation.
+- Audit events and notifications.
+
+Frontend
+- Donor: start handover, show QR (`qrcode.react`) with countdown/
+  regenerate; QR hidden when the tab is hidden (visibilitychange).
+- Recipient: scan QR with the browser camera (`@zxing/browser`/
+  `qr-scanner`, permission handling) or enter the manual code;
+  verification result, confirm receipt; donor confirmation if required.
+- Handover timeline/history page.
+- Requires live connectivity; clear offline message.
+
+Tests
+- Replay, expiry, wrong participant, wrong transaction, attempt limits,
+  atomic completion, payload contains no sensitive data.
+
+Done when
+- Two devices/browsers complete a full donation: request -> approve ->
+  reserve -> QR -> scan -> confirm -> completed, with inventory updated.
+
+---------------------------------------------------------------------------
+### Module 15 - AI inventory insights (Gemini)
+Depends on: 6, 8  (original 6)
+
+Backend
+- Insights service: deterministic engine computes expiry risk,
+  approaching-expiry prioritization, and suggestions (use first, consider
+  donating if eligible per safety engine, dispose safely) with confidence.
+- Gemini only writes friendlier explanation text and ordering hints from a
+  de-identified summary (medicine names/forms/expiry buckets, no user
+  data), with `responseSchema` output, Zod validation, and a
+  banned-phrase filter (no dosing, diagnosis, or substitution advice).
+  Gemini can never add a "donate" suggestion the safety engine did not
+  allow.
+- Deterministic template text when Gemini is unavailable/over quota;
+  results cached in AiCache by inventory hash (e.g. 24 h); per-user rate
+  limit.
+
+Frontend
+- Insights card list on Home/Inventory with explanations, an "AI-assisted"
+  or "rule-based" label, and actions (open medicine, start donation).
+
+Tests
+- Deterministic fallback output, no clinical advice, recommendations never
+  bypass safety outcomes, cache hit avoids Gemini call, quota guardrail.
+
+Done when
+- Insights render in the browser from real inventory with Gemini on and
+  Gemini off.
+
+---------------------------------------------------------------------------
+### Module 16 - AI matching and recommendations
+Depends on: 11, 12, 15  (original 11)
+
+Backend
+- Structured deterministic compatibility scoring: name, generic/
+  ingredient, strength, form, quantity, expiry urgency, distance,
+  recipient needs, org verification, trust (when available).
+- Recipient needs/wishlist model; donor-side "who needs this" suggestions;
+  recipient-side recommendations; organization matching.
+- Explainable reasons per match; natural-language search where Gemini maps
+  the query text (only) to the shared structured filter schema, validated
+  by Zod, falling back to keyword search; feedback (helpful/not).
+- Never claims clinical substitution; only exact-match-safe suggestions
+  plus clearly labeled "similar (consult a pharmacist)" where policy allows.
+
+Frontend
+- Needs/wishlist page, "Recommended for you" section, match reasons,
+  donor suggestions on listing detail, natural-language search box,
+  feedback buttons.
+
+Tests
+- Scoring determinism, explanation presence, safety-blocked listings never
+  recommended, NL-search invalid model output rejected, fallback behavior.
+
+Done when
+- Recommendations appear with reasons in the browser and respond to
+  feedback; NL search works with Gemini on and falls back with it off.
+
+---------------------------------------------------------------------------
+### Module 17 - Trust and reputation
+Depends on: 14, 10  (original 18)
+
+Backend
+- Reviews only after completed handover, one per participant per
+  handover, validation, contact-info filtering, moderation (hide/remove).
+- Metrics: completed transactions, completion rate, response time, safety
+  compliance; badges (Verified Organization, Experienced Donor,
+  Consistent Recipient, Perfect Completion, Highly Responsive, Safety
+  Compliant) with documented criteria and explanations.
+- Recalculation job (job runner).
+
+Frontend
+- Leave review after completion, public profile pages (user/org) with
+  metrics, badges, explanations, reviews.
+
+Tests
+- Review eligibility and duplicates, contact filtering, badge criteria.
+
+Done when
+- After a completed donation both parties review each other and badges/
+  metrics update in the browser.
+
+---------------------------------------------------------------------------
+### Module 18 - Abuse prevention and moderation
+Depends on: 17, 2  (original 19)
+
+Backend
+- Reports (user, listing, review, abuse) with reasons; report queue;
+  trust events; suspicious activity detection (rate anomalies, repeated
+  cancellations, failed QR attempts).
+- Admin actions: investigate, resolve, dismiss, escalate, flag/unflag,
+  suspend, deactivate, recalculate reputation, moderate reviews; self-
+  lockout and last-admin protection; all audited.
+
+Frontend
+- Report buttons on profiles/listings/reviews; admin moderation queue and
+  case detail pages.
+
+Tests
+- Report flow, admin-only actions, anomaly triggers, protections.
+
+Done when
+- A report filed in the browser is resolved by an admin, with resulting
+  sanctions enforced.
+
+---------------------------------------------------------------------------
+### Module 19 - Impact and analytics
+Depends on: 14, 17  (original 20)
+
+Backend
+- Personal impact: donation count, quantity, trends, monthly/yearly
+  (aggregation pipelines).
+- Platform/org analytics: donation velocity, lifecycle funnel,
+  supply/demand, privacy-safe geography (aggregated, k-anonymity
+  threshold), user/org activity, inventory and expiry/waste risk.
+- Environmental/economic estimates using documented factors; factual vs
+  estimated clearly separated; only completed handovers count.
+- Methodology endpoint.
+
+Frontend
+- Impact page with Recharts charts, methodology page, shareable image card
+  generated in the browser (no private data), org analytics page.
+
+Tests
+- Aggregation correctness, only completed counted, small-group suppression.
+
+Done when
+- Impact numbers in the browser equal values computed from test data.
+
+---------------------------------------------------------------------------
+### Module 20 - Dashboard (full)
+Depends on: 3, 5, 6, 11, 12, 13, 14, 17, 19  (original 2)
+
+Backend
+- `GET /api/v1/dashboard` aggregating real values per role: medicine
+  totals, expiring, expired, active listings, pending/approved requests,
+  reservations, handover status, unread notifications, personal impact,
+  trust summary; organization dashboard; data freshness timestamp.
+
+Frontend
+- Home dashboard with cards, quick actions (add medicine, scan, donate,
+  browse, view requests), loading/empty/stale/offline/error states,
+  "server waking up" state for cold starts, organization dashboard variant.
+
+Tests
+- Each card equals its source module values; role-specific composition.
+
+Done when
+- Every card in the browser shows live values matching source pages; no
+  pending placeholders remain.
+
+---------------------------------------------------------------------------
+### Module 21 - Admin dashboard
+Depends on: 2, 7, 8, 10, 18, 19, 20  (original 21)
+
+Backend
+- Admin overview: users, inventory, verified units, active donations,
+  pending org applications, safety review counts, job status (last run,
+  failures), DB stats (Atlas storage vs 512 MB), memory, analytics
+  endpoints, user management search.
+- Free-tier usage panel data: Gemini calls today/this minute vs limits,
+  Cloudinary usage (Admin API `usage`, cached to avoid its rate limit),
+  storage warnings at 80%.
+- Server-side ADMIN/SUPERADMIN checks; SUPERADMIN-only role changes.
+
+Frontend
+- Admin area (role-gated section): overview, analytics, org verification
+  queue, safety review, recalls, moderation, trust events, audit logs,
+  system health + free-tier usage, user management - linking to pages from
+  earlier modules.
+
+Tests
+- Non-admin denied everywhere, last-admin/self-lockout safeguards, totals
+  correctness, usage warnings.
+
+Done when
+- Admin can operate the whole platform from the web admin area.
+
+---------------------------------------------------------------------------
+### Module 22 - Offline mode, network and error resilience
+Depends on: 3, 20  (original 24, 26)
+
+Backend
+- Sync-friendly endpoints: client temporary IDs, version fields for
+  conflict detection, batch sync endpoint, idempotent mutations.
+
+Frontend
+- Connectivity detection (`navigator.onLine` + backend reachability ping;
+  online/offline/reconnecting/server-waking states), offline banner.
+- Service worker precache of the app shell so the app opens offline.
+- Persistent TanStack Query cache in IndexedDB with expiry and
+  stale-while-revalidate; cleared on logout.
+- Offline inventory create/edit/quantity/delete via a persistent mutation
+  queue in IndexedDB (Dexie); pending-sync badges; sync center (status,
+  retry, discard); automatic sync on reconnect/focus and manual sync with
+  backoff; temp ID replacement; conflict resolution UI; recovery after
+  browser restart (queue resumes after re-authentication).
+- Timeouts (longer first-request timeout for Render cold starts),
+  retry/backoff, and specific UX for 401/403/409/429/5xx.
+- Request submission and QR handover blocked offline with explanation.
+
+Tests
+- Queue persistence across reload (fake-indexeddb), conflict cases,
+  retry/backoff, error mapping tests.
+
+Done when
+- With the browser offline (DevTools offline or airplane mode on a phone)
+  the user edits inventory, closes and reopens the app, reconnects, and
+  changes sync correctly with conflicts surfaced.
+
+---------------------------------------------------------------------------
+### Module 23 - Security hardening and privacy
+Depends on: all functional modules (1-22)  (original 22, 29)
+
+Backend
+- Review: JWT algorithm pinning, token versions, cookie flags, CSRF
+  checks, NoSQL injection sanitization (`sanitizeFilter`, strict Zod),
+  mass-assignment protection, IDOR sweep of every route, privilege
+  escalation tests, QR hashing/attempt limits, upload validation
+  (magic bytes, size, re-encoding via Cloudinary), secret redaction,
+  security headers and strict CSP, CORS, rate limits per route, Gemini
+  prompt-injection review, Cloudinary assets not publicly listable.
+- Privacy: field minimization in every response, data export and account
+  deletion endpoints (deletion also removes Cloudinary assets and push
+  subscriptions), retention jobs, consent records, Gemini data-sharing
+  disclosure.
+
+Frontend
+- Storage audit (no tokens in localStorage/sessionStorage, IndexedDB
+  cleared on logout), no sensitive data in console logs, QR hidden when tab
+  is not visible, privacy policy and consent pages, data export (JSON
+  download) and delete account flows.
+
+Tests
+- Automated security test suite (authz matrix for every route, injection
+  payloads, CSRF), privacy response snapshots.
+
+Done when
+- Security test suite passes, threat model documented in
+  `docs/threat-model.md`, and no critical/high findings remain
+  (`npm audit` and free OWASP ZAP baseline scan included).
+
+---------------------------------------------------------------------------
+### Module 24 - Performance and optimization
+Depends on: 23  (original 28)
+
+- Index review with explain plans, pagination everywhere, caching for hot
+  reads, load tests with k6/autocannon against the LOCAL stack only
+  (P95/P99 targets defined, e.g. P95 < 300 ms for reads), large
+  inventory/marketplace datasets, Lighthouse (performance, PWA,
+  accessibility) scores recorded, route-level code splitting and bundle
+  size budget, list virtualization, Cloudinary responsive image sizes
+  (`f_auto,q_auto` named transformations), scan/OCR time, sync time,
+  memory profiling (fits Render free 512 MB), cold-start time measured,
+  error monitoring with Sentry free plan (optional) on backend and web.
+
+Done when
+- Load test report meets targets; web performance (Lighthouse, Web Vitals)
+  measured and recorded.
+
+---------------------------------------------------------------------------
+### Module 25 - QA and end-to-end testing
+Depends on: 24  (original 27)
+
+- Full Playwright E2E suite covering every module's flows across Chromium,
+  Firefox, and WebKit plus mobile viewports; two-user flows use two
+  browser contexts; QR handover tested via the manual code and via a fake
+  camera stream (`--use-file-for-fake-video-capture`) in Chromium.
+- Regression suite, concurrency and idempotency suites, accessibility audit
+  (@axe-core/playwright + manual keyboard/screen reader pass), real-device
+  checks on at least one Android phone and one iPhone (installed PWA).
+- External services faked in CI; one manual smoke run against real Gemini
+  and Cloudinary free tiers per release.
+- Old prototype QA totals are not evidence.
+
+Done when
+- Full E2E suite green on CI; traceability matrix shows every requirement
+  verified with evidence.
+
+---------------------------------------------------------------------------
+### Module 26 - Production and deployment ($0)
+Depends on: 25  (original 30)
+
+Backend
+- Render free web service from `render.yaml` (build: `npm ci && npm run
+  build`; start: `node apps/backend/dist/server.js`; health check
+  `/health/ready`); Express serves the API and the built React app.
+- Environment variables stored in Render and GitHub Actions secrets (no
+  secrets in the repo); separate values per environment.
+- MongoDB Atlas M0 for production and a second Atlas project with its own
+  M0 cluster for staging; network access and least-privilege DB users;
+  indexes synced on deploy.
+- Backups (M0 has no automated backups): scheduled GitHub Actions workflow
+  runs `mongodump --archive --gzip`, encrypts the archive with a secret
+  passphrase, and stores it as a short-retention workflow artifact in a
+  PRIVATE repo; restore into the staging cluster is tested.
+- Cloudinary: one free account, separate folders per environment
+  (`medicycle/staging`, `medicycle/prod`), strict transformations on, no
+  unsigned upload presets.
+- Gemini: separate free API keys per environment from projects without
+  billing.
+- Scheduled jobs: GitHub Actions `jobs.yml` calls `/internal/jobs/:name`
+  with `JOB_SECRET` (expiry daily, reservation expiry every 15-30 min,
+  recalculations nightly, orphan cleanup weekly).
+- CORS, headers, rate limits, logging, health, graceful shutdown,
+  monitoring and alerts (UptimeRobot free on `/health/ready` with email
+  alerts; Sentry free optional). Only production is kept warm.
+
+Frontend
+- Production build served by Express from the same origin; staging and
+  production builds via env; PWA manifest (name, icons, theme), service
+  worker update prompt, permission copy for camera/location/notifications,
+  privacy policy page.
+
+Docs
+- Environment setup, free-tier account setup (no billing), deployment,
+  backup/restore, rollback (redeploy the previous commit in Render),
+  incident response, smoke tests, free-tier usage monitoring, deployment
+  checklist.
+
+Done when
+- Staging and production deployed on free tiers, smoke tests pass, restore
+  and rollback demonstrated, total monthly cost is $0 (no billing attached
+  anywhere), go/no-go checklist (section 9) signed off.
+
+## 6. Original feature area -> module mapping
+
+| Original feature area | Module |
+| --- | --- |
+| 1 Authentication | 1 |
+| 2 Dashboard | 20 |
+| 3 Inventory | 3 |
+| 4 AI scanner/OCR | 4 |
+| 5 Expiry management | 6 |
+| 6 AI insights | 15 |
+| 7 Donation marketplace | 11 |
+| 8 Safety engine | 8 |
+| 9 Recall intelligence | 7 |
+| 10 Location discovery | 9 |
+| 11 AI matching | 16 |
+| 12 Requests | 12 |
+| 13 Reservation | 13 |
+| 14 QR handover | 14 |
+| 15 Notifications | 5 |
+| 16 Deep linking | 5 |
+| 17 Organization portal | 10 |
+| 18 Trust and reputation | 17 |
+| 19 Abuse/moderation | 18 |
+| 20 Impact/analytics | 19 |
+| 21 Admin dashboard | 21 |
+| 22 Advanced security | 1 (auth parts) + 23 |
+| 23 Audit telemetry | 2 |
+| 24 Offline mode | 22 |
+| 25 Idempotency | 13 |
+| 26 Network resilience | 22 |
+| 27 QA/testing | 25 (plus tests in every module) |
+| 28 Performance | 24 |
+| 29 Privacy | 23 (plus privacy rules in every module) |
+| 30 Production/deployment | 26 |
+
+## 7. Verification matrix (apply to every module where relevant)
+
+| Dimension | Minimum verification |
+| --- | --- |
+| Correctness | Normal flow, empty state, boundaries, invalid input, stale state |
+| Authorization | Anonymous, wrong role, wrong owner, wrong participant, suspended |
+| Safety | Expiry, recall, restricted product, missing data, review required |
+| Concurrency | Competing claims, duplicate requests, repeat callback, double scan, multiple tabs |
+| Resilience | Timeout, unavailable dependency (Gemini/Cloudinary/push), quota exceeded, cold start, retry, page reload, offline |
+| Privacy | Response fields, logs, push payloads, QR contents, location precision, data sent to Gemini |
+| Accessibility | Screen reader labels, keyboard navigation, contrast, zoom/text size, focus order |
+| Observability | Request IDs, structured errors, redacted logs |
+| Data integrity | Indexes, atomic transitions, migrations |
+| Cost | No paid API calls, guardrails enforced, Cloudinary assets cleaned up |
+
+Use synthetic data only in tests and fixtures.
+
+## 8. Traceability record
+
+Keep `docs/traceability.md` with one row per requirement:
+Requirement ID (e.g. `M14-QR-REPLAY`), requirement, module, backend/web
+locations, tests, status (Not started / In progress / Blocked / Verified),
+evidence (test run, screenshot/demo, date).
+
+A module is Complete only when all its rows are Verified.
+
+## 9. Production go/no-go checklist
+
+Product and safety
+- Jurisdictions and donation workflows approved by legal/pharmacy experts.
+- Prohibited categories, eligibility rules, recall process, review staffing,
+  appeals documented; AI/OCR limitations visible to users.
+
+Security and privacy
+- Threat model, privacy review, retention/deletion, consent, data export
+  approved; Gemini free-tier data use disclosed; independent security test
+  with critical/high fixed; secrets managed outside source (Render env
+  vars, GitHub secrets).
+
+Reliability and operations
+- Load and E2E tests pass; backup/restore, rollback, job recovery proven;
+  uptime monitoring, alerts, runbooks, support contact ready; cold-start
+  behavior acceptable and communicated in the UI.
+
+Cost
+- No billing account or card attached to any provider; free-tier limits
+  recorded and guardrails tested; usage below 80% of every free limit
+  during the pilot.
+
+Release
+- PWA installable on Android and iOS, privacy policy published,
+  accessibility and browser/device matrix complete; staged rollout via
+  staging first and feature flags/kill switches (e.g. `AI_ENABLED=false`)
+  ready; product owner accepts traceability and known limitations.
+
+## 10. Current project state
+
+- Module 0: BLOCKED on two items; everything else is implemented and
+  verified (see docs/traceability.md):
+  - Built: npm workspaces (shared/backend/web), env validation, Express 5
+    hardening, error envelope, redacting logs, Mongo retry/readiness,
+    graceful shutdown, Docker Compose replica set, React PWA shell with
+    shared UI kit, /debug health page, CI workflow, README/API docs.
+  - Tests: 93 passing (shared 5, backend 47 on real MongoDB, web 41).
+  - Live demo: Docker Mongo + `npm run dev`; /debug showed ready, flipped to
+    not ready when Mongo stopped, and reconnected automatically. The
+    production build served the API and PWA from one Express origin.
+  - Still open: (1) `.env.example` must be created by a developer (the
+    coding agent may not create `.env*` files under the organization
+    content policy; the README lists every key); (2) the CI workflow must
+    run on GitHub after the repo is pushed (git is not installed here).
+- The previous Expo/React Native guide is kept as `guide.expo-original.txt`;
+  its earlier work is not present here and does not carry over.
+- Module 1: BLOCKED on one item; everything else is implemented and
+  verified (see docs/traceability.md):
+  - Built: register/login, rotating httpOnly refresh cookie with reuse
+    detection and multi-tab grace window, CSRF checks, logout/logout-all,
+    sessions list/revoke, profile, change password, deactivate, lockout and
+    auth rate limits, role checks, admin suspend/unsuspend with self-lockout
+    and transactional last-admin protection, SUPERADMIN seed script,
+    Cloudinary avatar upload with free-tier quota; web sign-in/up, help,
+    profile/photo, settings, password, sessions, deactivate pages, session
+    restore, cross-tab refresh lock and sign-out sync, responsive app shell.
+  - Tests: 208 passing in total (shared 15, backend 102 on real MongoDB,
+    web 91).
+  - Live demo in Chrome against Docker MongoDB covered every flow listed in
+    Module 1 "Done when" except a real Cloudinary upload.
+  - Still open: real avatar upload needs free Cloudinary credentials
+    (none configured; the API answers with a clear 503 until then).
+- Module 2: COMPLETE (see docs/traceability.md):
+  - Built: append-only, HMAC hash-chained audit log (AUDIT_HMAC_SECRET,
+    required in production), events for every Module 1 security action,
+    admin actions, role denials and cross-user access attempts, redaction
+    and IP/email fingerprints, admin list/filter/paginate/verify API, user
+    security-activity API; web Audit Log page (filters, severity chips,
+    infinite scroll, detail view, verify) and Security Activity page.
+  - Tests: 238 passing in total (shared 15, backend 124, web 99).
+  - Live demo: admin browsed and filtered real events from Module 1
+    actions, verified integrity, detected a direct database edit; a normal
+    user saw only their own security activity.
+  - Built while Module 1 is blocked only on Cloudinary credentials, which
+    Module 2 does not depend on.
+- Next step: Module 3 - Medicine inventory.
